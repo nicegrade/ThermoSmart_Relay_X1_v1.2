@@ -1,4 +1,6 @@
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <esp_wifi.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <Wire.h>
@@ -12,6 +14,7 @@
 
 DNSServer dnsServer;
 Preferences preferences;
+WiFiUDP arpKeepAliveUdp;
 
 // ========== Глобальные переменные ==========
 float currentTemp = 22.5f;
@@ -30,6 +33,8 @@ uint8_t sensorReadFailures = 0;
 unsigned long nextSensorAlarmAt = 0;
 String adminPassword = DEFAULT_PASSWORD;
 unsigned long lastWiFiCheck = 0;
+unsigned long lastArpBeacon = 0;
+uint8_t wifiReconnectFails = 0;
 unsigned long lastSensorRead = 0;
 unsigned long buttonPressStart = 0;
 bool apModeActive = false;
@@ -40,6 +45,7 @@ bool buzzerEnabled = true;
 bool pendingWifiConnect = false;
 String pendingWifiSsid = "";
 String pendingWifiPass = "";
+unsigned long wifiConnectAtMs = 0;
 
 // ========== SHTC3 ==========
 static uint8_t shtc3Crc8(const uint8_t* data, size_t len) {
@@ -156,60 +162,145 @@ void checkBootButton() {
 }
 
 // ========== Wi-Fi & NTP ==========
-bool connectToWiFi() {
+static unsigned long lastApRetryCheck = 0;
+static bool ntpInitialized = false;
+
+static void disableWifiPowerSave() {
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+}
+
+static void sendArpKeepAlive() {
+    if (apModeActive || WiFi.status() != WL_CONNECTED) return;
+    IPAddress gw = WiFi.gatewayIP();
+    if (gw != IPAddress(0, 0, 0, 0)) {
+        arpKeepAliveUdp.beginPacket(gw, 9);
+        arpKeepAliveUdp.write((uint8_t)0);
+        arpKeepAliveUdp.endPacket();
+    }
+    disableWifiPowerSave();
+}
+
+void syncNTP() {
+    configTime(5 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    ntpInitialized = true;
+}
+
+static bool getSavedWifiCredentials(String &ssid, String &pass) {
     preferences.begin("wifi", true);
-    String ssid = preferences.getString("ssid", "");
-    String pass = preferences.getString("password", "");
+    ssid = preferences.getString("ssid", "");
+    pass = preferences.getString("password", "");
     preferences.end();
-    if (ssid.isEmpty()) return false;
+    return !ssid.isEmpty();
+}
 
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false); // Отключаем энергосбережение Wi-Fi для мгновенного отклика с телефона!
+static bool beginWifiStation(bool keepApAlive = false) {
+    String ssid, pass;
+    if (!getSavedWifiCredentials(ssid, pass)) return false;
+
+    WiFi.mode(keepApAlive ? WIFI_AP_STA : WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    disableWifiPowerSave();
     WiFi.begin(ssid.c_str(), pass.c_str());
+    return true;
+}
 
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+bool connectToWiFi() {
+    if (!beginWifiStation(false)) return false;
+
+    uint8_t attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 25) {
         esp_task_wdt_reset();
-        delay(300);
+        delay(200);
         attempts++;
     }
+
     if (WiFi.status() == WL_CONNECTED) {
-        LOG_INFO("Wi-Fi подключен: %s (%s)", ssid.c_str(), WiFi.localIP().toString().c_str());
+        disableWifiPowerSave();
+        sendArpKeepAlive();
+        LOG_INFO("Wi-Fi подключен: %s (%s)", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
         return true;
     }
     return false;
 }
 
 void startAPMode() {
-    apModeActive = true;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.setSleep(false);
-    WiFi.softAP(AP_SSID, AP_PASSWORD);
-    dnsServer.start(53, "*", WiFi.softAPIP());
-    LOG_WARN("Запущена точка доступа: %s (%s)", AP_SSID, WiFi.softAPIP().toString().c_str());
+    if (!apModeActive) {
+        apModeActive = true;
+        lastApRetryCheck = millis();
+        WiFi.mode(WIFI_AP_STA);
+        disableWifiPowerSave();
+        WiFi.softAP(AP_SSID, AP_PASSWORD);
+        dnsServer.start(53, "*", WiFi.softAPIP());
+        LOG_WARN("Запущена точка доступа: %s (%s)", AP_SSID, WiFi.softAPIP().toString().c_str());
+    }
 }
 
-void syncNTP() {
-    configTime(5 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+void stopAPMode() {
+    if (apModeActive) {
+        dnsServer.stop();
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        apModeActive = false;
+        disableWifiPowerSave();
+        LOG_INFO("Точка доступа остановлена, переход в штатный режим STA");
+    }
 }
 
 void checkWiFi() {
-    if (pendingWifiConnect) {
+    if (pendingWifiConnect && millis() >= wifiConnectAtMs) {
         pendingWifiConnect = false;
         preferences.begin("wifi", false);
         preferences.putString("ssid", pendingWifiSsid);
         preferences.putString("password", pendingWifiPass);
         preferences.end();
         dataStoreSaveBackup();
-        delay(300);
         ESP.restart();
     }
 
-    if (apModeActive) return;
-    if (WiFi.status() != WL_CONNECTED && millis() - lastWiFiCheck > 15000) {
-        lastWiFiCheck = millis();
-        LOG_WARN("Потерян Wi-Fi, переподключение...");
-        WiFi.reconnect();
+    unsigned long now = millis();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (apModeActive) {
+            LOG_INFO("Домашний Wi-Fi обнаружен: %s (%s)", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+            stopAPMode();
+        }
+        if (!ntpInitialized) {
+            syncNTP();
+        }
+        wifiReconnectFails = 0;
+
+        if (now - lastArpBeacon >= 30000UL) {
+            lastArpBeacon = now;
+            sendArpKeepAlive();
+        }
+        return;
+    }
+
+    if (apModeActive) {
+        if (now - lastApRetryCheck >= 180000UL) {
+            lastApRetryCheck = now;
+            if (beginWifiStation(true)) {
+                LOG_INFO("Фоновая проверка доступности домашнего Wi-Fi...");
+            }
+        }
+        return;
+    }
+
+    if (now - lastWiFiCheck >= 15000UL) {
+        lastWiFiCheck = now;
+        wifiReconnectFails++;
+
+        if (wifiReconnectFails >= 5) {
+            wifiReconnectFails = 0;
+            LOG_WARN("Мягкий перезапуск Wi-Fi интерфейса...");
+            WiFi.disconnect(false);
+            beginWifiStation(false);
+        } else {
+            LOG_WARN("Потерян Wi-Fi, попытка переподключения (%u/5)...", wifiReconnectFails);
+            disableWifiPowerSave();
+            WiFi.reconnect();
+        }
     }
 }
 

@@ -189,10 +189,10 @@ button,input{font:inherit;color:inherit}
 <div class="blk">
 <span class="btitle">Система</span>
 <div class="g2">
-<button class="btn" onclick="if(confirm('Перезагрузить?'))fetch('/restart')">Перезагрузка</button>
-<button class="btn wn" onclick="if(confirm('Сбросить Wi-Fi?'))fetch('/reset-wifi',{method:'POST'})">Сброс Wi-Fi</button>
+<button class="btn" onclick="sysReboot()">Перезагрузка</button>
+<button class="btn wn" onclick="sysResetWifi()">Сброс Wi-Fi</button>
 </div>
-<button class="btn er" style="width:100%;margin-top:8px" onclick="if(confirm('Сбросить все настройки?'))fetch('/factory-reset')">Сброс до заводских</button>
+<button class="btn er" style="width:100%;margin-top:8px" onclick="sysFactoryReset()">Сброс до заводских</button>
 </div>
 </div>
 </section>
@@ -207,7 +207,7 @@ button,input{font:inherit;color:inherit}
 
 <script>
 const H={'Content-Type':'application/json'};
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2200);}
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2500);}
 let buz=true,tm=null,netMode='STA',netIp='0.0.0.0',upSec=0;
 
 function togSettings(){
@@ -312,6 +312,24 @@ const fd=new FormData();fd.append('firmware',f);
 const x=new XMLHttpRequest();x.open('POST','/update');
 x.onload=()=>toast(x.status===200?'Прошито! Перезагрузка...':'Ошибка OTA');
 x.send(fd);toast('Загрузка...');
+}
+
+async function sysReboot(){
+if(!confirm('Перезагрузить?'))return;
+toast('Перезагрузка устройства...');
+try{await fetch('/restart');}catch(e){}
+}
+
+async function sysResetWifi(){
+if(!confirm('Сбросить Wi-Fi?'))return;
+toast('Настройки Wi-Fi сброшены. Перезагрузка...');
+try{await fetch('/reset-wifi',{method:'POST'});}catch(e){}
+}
+
+async function sysFactoryReset(){
+if(!confirm('Сбросить все настройки?'))return;
+toast('Сброс до заводских настроек. Перезагрузка...');
+try{await fetch('/factory-reset');}catch(e){}
 }
 
 document.addEventListener('DOMContentLoaded',()=>{load();loadBuz();wifiStat();setInterval(load,5000);setInterval(wifiStat,15000);});

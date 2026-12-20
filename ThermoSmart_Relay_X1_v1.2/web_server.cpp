@@ -26,6 +26,7 @@ extern bool buzzerEnabled;
 extern bool pendingWifiConnect;
 extern String pendingWifiSsid;
 extern String pendingWifiPass;
+extern unsigned long wifiConnectAtMs;
 
 extern void saveAllSettings();
 extern float getCurrentTarget();
@@ -233,13 +234,19 @@ void initAsyncWebServer() {
             r->send(200, "application/json", "{\"scanning\":true,\"networks\":[]}");
             return;
         }
-        String json = "{\"scanning\":false,\"networks\":[";
+
+        DynamicJsonDocument doc(2048);
+        doc["scanning"] = false;
+        JsonArray networks = doc.createNestedArray("networks");
         for (int i = 0; i < n; i++) {
-            if (i) json += ",";
-            json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",\"rssi\":" + String(WiFi.RSSI(i)) + "}";
+            JsonObject net = networks.createNestedObject();
+            net["ssid"] = WiFi.SSID(i);
+            net["rssi"] = WiFi.RSSI(i);
         }
-        json += "]}";
         WiFi.scanDelete();
+
+        String json;
+        serializeJson(doc, json);
         r->send(200, "application/json", json);
     });
 
@@ -258,6 +265,7 @@ void initAsyncWebServer() {
             }
             pendingWifiSsid = ssid;
             pendingWifiPass = doc["password"] | "";
+            wifiConnectAtMs = millis() + 600;
             pendingWifiConnect = true;
             LOG_INFO("Сохранение новой сети Wi-Fi: %s", ssid.c_str());
             r->send(200, "application/json", "{\"status\":\"ok\"}");
@@ -303,20 +311,24 @@ void initAsyncWebServer() {
                 pendingReboot = true;
                 rebootAtMs = millis() + 1000;
             } else {
-                r->send(500, "text/plain", "Update failed");
+                r->send(500, "text/plain", "Update failed: " + String(Update.getError()));
             }
         },
         [](AsyncWebServerRequest* r, String filename, size_t index, uint8_t* data, size_t len, bool final) {
-            if (!r->authenticate("admin", adminPassword.c_str())) return;
+            if (!checkBasicAuth(r)) return;
             if (!index) {
                 LOG_INFO("OTA: Начало обновления (%s)", filename.c_str());
-                Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+                    LOG_ERROR("OTA: Ошибка старта (%u)", Update.getError());
+                }
             }
             if (Update.isRunning()) {
-                Update.write(data, len);
+                if (Update.write(data, len) != len) {
+                    LOG_ERROR("OTA: Ошибка записи (%u)", Update.getError());
+                }
                 if (final) {
                     if (Update.end(true)) LOG_INFO("OTA: Прошивка успешно записана");
-                    else LOG_ERROR("OTA: Ошибка завершения");
+                    else LOG_ERROR("OTA: Ошибка завершения (%u)", Update.getError());
                 }
             }
         }

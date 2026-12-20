@@ -3,6 +3,8 @@
 #include <LittleFS.h>
 #include <time.h>
 #include <stdarg.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #pragma pack(push, 1)
 struct StatPoint {
@@ -15,47 +17,54 @@ struct StatPoint {
 static StatPoint* statRing = nullptr;
 static uint16_t statHead = 0;
 static uint16_t statCount = 0;
+static uint32_t lastStatTs = 0;
 static bool dirtyStats = false;
-static unsigned long lastStatSaveMs = 0;
 static unsigned long lastBackupMs = 0;
-static bool hasSavedThisBoot = false;
 
 #define RAM_LOG_CAPACITY 100
-static String ramLogs[RAM_LOG_CAPACITY];
+#define RAM_LOG_LINE_LEN 160
+static char ramLogs[RAM_LOG_CAPACITY][RAM_LOG_LINE_LEN];
 static uint8_t logHead = 0;
 static uint8_t logCount = 0;
 static size_t totalLogBytes = 0;
 
-static portMUX_TYPE storeMux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t storeMutex = nullptr;
 
-static String getTimestamp() {
+static inline bool lockStore(TickType_t timeout = pdMS_TO_TICKS(200)) {
+    return storeMutex && (xSemaphoreTake(storeMutex, timeout) == pdTRUE);
+}
+
+static inline void unlockStore() {
+    if (storeMutex) xSemaphoreGive(storeMutex);
+}
+
+static void formatTimestamp(char* buf, size_t len) {
     time_t now = time(nullptr);
-    struct tm* t = localtime(&now);
-    char buf[32];
-    if (now >= 100000 && t && strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", t) > 0) {
-        return String(buf);
+    struct tm ti;
+    if (now >= 100000 && localtime_r(&now, &ti) && strftime(buf, len, "%Y-%m-%d %H:%M:%S", &ti) > 0) {
+        return;
     }
     unsigned long sec = millis() / 1000;
     unsigned long min = sec / 60;
     unsigned long hr = min / 60;
-    snprintf(buf, sizeof(buf), "uptime %lud %02lu:%02lu:%02lu", hr / 24, hr % 24, min % 60, sec % 60);
-    return String(buf);
+    snprintf(buf, len, "uptime %lud %02lu:%02lu:%02lu", hr / 24, hr % 24, min % 60, sec % 60);
 }
 
-static void pushRamLog(const String& entry) {
-    portENTER_CRITICAL(&storeMux);
+// Вызывается только при захваченном storeMutex
+static void pushRamLogUnsafe(const char* entry) {
     if (logCount == RAM_LOG_CAPACITY) {
-        totalLogBytes -= ramLogs[logHead].length() + 1;
+        totalLogBytes -= strlen(ramLogs[logHead]) + 1;
     } else {
         logCount++;
     }
-    ramLogs[logHead] = entry;
-    totalLogBytes += entry.length() + 1;
+    strncpy(ramLogs[logHead], entry, RAM_LOG_LINE_LEN - 1);
+    ramLogs[logHead][RAM_LOG_LINE_LEN - 1] = '\0';
+    totalLogBytes += strlen(ramLogs[logHead]) + 1;
     logHead = (logHead + 1) % RAM_LOG_CAPACITY;
-    portEXIT_CRITICAL(&storeMux);
 }
 
-static void appendLogFlash(const String& entry) {
+// Вызывается только при захваченном storeMutex
+static void appendLogFlashUnsafe(const char* entry) {
     File f = LittleFS.open(LOG_FILE, FILE_APPEND);
     if (!f) return;
     f.println(entry);
@@ -68,6 +77,10 @@ static void appendLogFlash(const String& entry) {
 }
 
 void dataStoreInit() {
+    if (!storeMutex) {
+        storeMutex = xSemaphoreCreateMutex();
+    }
+
     if (!LittleFS.begin(true)) {
         Serial.println("[FS] LittleFS mount failed!");
         return;
@@ -81,7 +94,11 @@ void dataStoreInit() {
             f.read((uint8_t*)&statCount, sizeof(statCount));
             f.read((uint8_t*)statRing, sizeof(StatPoint) * STATS_CAPACITY);
             if (statHead >= STATS_CAPACITY || statCount > STATS_CAPACITY) {
-                statHead = 0; statCount = 0;
+                statHead = 0;
+                statCount = 0;
+            } else if (statCount > 0) {
+                uint16_t lastIdx = (statHead == 0) ? (STATS_CAPACITY - 1) : (statHead - 1);
+                lastStatTs = statRing[lastIdx].ts;
             }
         }
         if (f) f.close();
@@ -93,7 +110,7 @@ void dataStoreInit() {
             while (lf.available()) {
                 String l = lf.readStringUntil('\n');
                 l.trim();
-                if (l.length() > 3) pushRamLog(l);
+                if (l.length() > 3) pushRamLogUnsafe(l.c_str());
             }
             lf.close();
         }
@@ -102,6 +119,8 @@ void dataStoreInit() {
 
 void dataStoreSaveBackup() {
     if (!statRing || !dirtyStats) return;
+    if (!lockStore(pdMS_TO_TICKS(500))) return;
+
     File f = LittleFS.open(STATS_FILE, FILE_WRITE);
     if (f) {
         f.write((uint8_t*)&statHead, sizeof(statHead));
@@ -111,6 +130,7 @@ void dataStoreSaveBackup() {
         dirtyStats = false;
         lastBackupMs = millis();
     }
+    unlockStore();
 }
 
 void dataStoreLoop() {
@@ -120,25 +140,33 @@ void dataStoreLoop() {
 }
 
 static void writeLog(const char* level, const char* msg) {
-    String entry = "[" + getTimestamp() + "] [" + level + "] " + msg;
-    pushRamLog(entry);
-    appendLogFlash(entry);
+    char ts[32];
+    formatTimestamp(ts, sizeof(ts));
+
+    char entry[RAM_LOG_LINE_LEN];
+    snprintf(entry, sizeof(entry), "[%s] [%s] %s", ts, level, msg);
+
+    if (lockStore()) {
+        pushRamLogUnsafe(entry);
+        appendLogFlashUnsafe(entry);
+        unlockStore();
+    }
 }
 
 void logInfo(const char* fmt, ...) {
-    char buf[200];
+    char buf[120];
     va_list args; va_start(args, fmt); vsnprintf(buf, sizeof(buf), fmt, args); va_end(args);
     writeLog("INFO", buf);
 }
 
 void logWarn(const char* fmt, ...) {
-    char buf[200];
+    char buf[120];
     va_list args; va_start(args, fmt); vsnprintf(buf, sizeof(buf), fmt, args); va_end(args);
     writeLog("WARN", buf);
 }
 
 void logError(const char* fmt, ...) {
-    char buf[200];
+    char buf[120];
     va_list args; va_start(args, fmt); vsnprintf(buf, sizeof(buf), fmt, args); va_end(args);
     writeLog("ERROR", buf);
 }
@@ -152,14 +180,16 @@ void logRelay(bool state, float temp, float hum, float target) {
 
 String getLogsText() {
     String out;
+    if (!lockStore()) return out;
+
     out.reserve(totalLogBytes + 32);
-    portENTER_CRITICAL(&storeMux);
     uint8_t start = (logCount < RAM_LOG_CAPACITY) ? 0 : logHead;
     for (uint8_t i = 0; i < logCount; i++) {
         uint8_t idx = (start + i) % RAM_LOG_CAPACITY;
-        out += ramLogs[idx] + "\n";
+        out += ramLogs[idx];
+        out += '\n';
     }
-    portEXIT_CRITICAL(&storeMux);
+    unlockStore();
     return out;
 }
 
@@ -167,13 +197,15 @@ size_t getLogsSize() { return totalLogBytes; }
 uint16_t getLogsCount() { return logCount; }
 
 bool clearLogs() {
-    portENTER_CRITICAL(&storeMux);
-    logHead = 0; logCount = 0; totalLogBytes = 0;
-    for (int i = 0; i < RAM_LOG_CAPACITY; i++) ramLogs[i] = "";
-    portEXIT_CRITICAL(&storeMux);
-
+    if (!lockStore(pdMS_TO_TICKS(500))) return false;
+    logHead = 0;
+    logCount = 0;
+    totalLogBytes = 0;
+    memset(ramLogs, 0, sizeof(ramLogs));
     LittleFS.remove(LOG_FILE);
     LittleFS.remove(LOG_OLD_FILE);
+    unlockStore();
+
     writeLog("INFO", "Журнал событий очищен");
     return true;
 }
@@ -183,23 +215,25 @@ void statsUpdate(float temp, float hum) {
     time_t now = time(nullptr);
     if (now < 100000) return;
 
-    unsigned long ms = millis();
-    if (hasSavedThisBoot && (ms - lastStatSaveMs < STATS_INTERVAL_MS)) return;
+    uint32_t nowTs = (uint32_t)now;
+    uint32_t intervalSec = STATS_INTERVAL_MS / 1000UL;
+    if (lastStatTs > 0 && nowTs > lastStatTs && (nowTs - lastStatTs) < intervalSec) {
+        return;
+    }
 
     StatPoint pt;
-    pt.ts     = (uint32_t)now;
+    pt.ts     = nowTs;
     pt.temp10 = (int16_t)roundf(temp * 10.0f);
     pt.hum    = (uint8_t)constrain((int)roundf(hum), 0, 100);
 
-    portENTER_CRITICAL(&storeMux);
-    statRing[statHead] = pt;
-    statHead = (statHead + 1) % STATS_CAPACITY;
-    if (statCount < STATS_CAPACITY) statCount++;
-    dirtyStats = true;
-    portEXIT_CRITICAL(&storeMux);
-
-    lastStatSaveMs = ms;
-    hasSavedThisBoot = true;
+    if (lockStore()) {
+        statRing[statHead] = pt;
+        statHead = (statHead + 1) % STATS_CAPACITY;
+        if (statCount < STATS_CAPACITY) statCount++;
+        lastStatTs = nowTs;
+        dirtyStats = true;
+        unlockStore();
+    }
 }
 
 String getStatsJson(int days) {
@@ -208,13 +242,14 @@ String getStatsJson(int days) {
     uint32_t from = (now > (time_t)win) ? (uint32_t)(now - win) : 0;
 
     String out;
+    if (!lockStore()) return "{\"data\":[]}";
+
     out.reserve(statCount * 34 + 32);
     out = "{\"data\":[";
 
     bool first = true;
     char item[64];
 
-    portENTER_CRITICAL(&storeMux);
     uint16_t start = (statCount < STATS_CAPACITY) ? 0 : statHead;
     for (uint16_t i = 0; i < statCount; i++) {
         uint16_t idx = (start + i) % STATS_CAPACITY;
@@ -226,17 +261,19 @@ String getStatsJson(int days) {
         out += item;
         first = false;
     }
-    portEXIT_CRITICAL(&storeMux);
+    unlockStore();
 
     out += "]}";
     return out;
 }
 
 bool clearStats() {
-    portENTER_CRITICAL(&storeMux);
-    statHead = 0; statCount = 0; dirtyStats = false;
-    portEXIT_CRITICAL(&storeMux);
-    hasSavedThisBoot = false;
+    if (!lockStore(pdMS_TO_TICKS(500))) return false;
+    statHead = 0;
+    statCount = 0;
+    lastStatTs = 0;
+    dirtyStats = false;
     LittleFS.remove(STATS_FILE);
+    unlockStore();
     return true;
 }
