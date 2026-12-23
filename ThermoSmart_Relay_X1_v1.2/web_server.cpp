@@ -22,6 +22,7 @@ extern uint8_t sensorReadFailures;
 extern String adminPassword;
 extern bool apModeActive;
 extern bool buzzerEnabled;
+extern volatile bool pendingSaveSettings;
 
 extern bool pendingWifiConnect;
 extern String pendingWifiSsid;
@@ -49,10 +50,13 @@ static bool checkBasicAuth(AsyncWebServerRequest* r) {
 static void sendHtmlNoCache(AsyncWebServerRequest* r, const char* html) {
     AsyncWebServerResponse* resp = r->beginResponse_P(200, "text/html; charset=utf-8", html);
     resp->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    resp->addHeader("Connection", "close");
     r->send(resp);
 }
 
 void initAsyncWebServer() {
+    DefaultHeaders::Instance().addHeader("Connection", "close");
+
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
         if (!checkBasicAuth(r)) return;
         sendHtmlNoCache(r, MAIN_PAGE);
@@ -98,6 +102,7 @@ void initAsyncWebServer() {
     server.on("/api/set", HTTP_POST, [](AsyncWebServerRequest* r) {}, NULL,
         [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
             if (!checkBasicAuth(r)) return;
+            if (index + len != total) return;
 
             StaticJsonDocument<256> doc;
             if (deserializeJson(doc, data, len)) {
@@ -160,7 +165,7 @@ void initAsyncWebServer() {
                 LOG_INFO("Ручное реле: %s", manualRelay ? "ВКЛ" : "ВЫКЛ");
             }
 
-            if (saved) saveAllSettings();
+            if (saved) pendingSaveSettings = true;
             r->send(200, "application/json", saved ? "{\"status\":\"ok\",\"saved\":true}" : "{\"status\":\"ok\",\"saved\":false}");
         }
     );
@@ -173,12 +178,11 @@ void initAsyncWebServer() {
     server.on("/api/buzzer", HTTP_POST, [](AsyncWebServerRequest* r) {}, NULL,
         [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
             if (!checkBasicAuth(r)) return;
+            if (index + len != total) return;
             StaticJsonDocument<64> doc;
             if (deserializeJson(doc, data, len) == DeserializationError::Ok && doc.containsKey("enabled")) {
                 buzzerEnabled = doc["enabled"].as<bool>();
-                preferences.begin("thermostat", false);
-                preferences.putBool("buzzerEnabled", buzzerEnabled);
-                preferences.end();
+                pendingSaveSettings = true;
                 LOG_INFO("Звук: %s", buzzerEnabled ? "ВКЛ" : "ВЫКЛ");
                 r->send(200, "application/json", "{\"status\":\"ok\"}");
                 return;
@@ -190,6 +194,7 @@ void initAsyncWebServer() {
     server.on("/change-password", HTTP_POST, [](AsyncWebServerRequest* r) {}, NULL,
         [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
             if (!checkBasicAuth(r)) return;
+            if (index + len != total) return;
             StaticJsonDocument<256> doc;
             if (deserializeJson(doc, data, len)) {
                 r->send(400, "application/json", "{\"status\":\"error\",\"message\":\"Invalid JSON\"}");
@@ -206,7 +211,7 @@ void initAsyncWebServer() {
                 return;
             }
             adminPassword = newP;
-            saveAllSettings();
+            pendingSaveSettings = true;
             LOG_INFO("Пароль администратора изменён");
             r->send(200, "application/json", "{\"status\":\"ok\"}");
         }
@@ -253,6 +258,7 @@ void initAsyncWebServer() {
     server.on("/api/wifi/connect", HTTP_POST, [](AsyncWebServerRequest* r) {}, NULL,
         [](AsyncWebServerRequest* r, uint8_t* data, size_t len, size_t index, size_t total) {
             if (!checkBasicAuth(r)) return;
+            if (index + len != total) return;
             StaticJsonDocument<256> doc;
             if (deserializeJson(doc, data, len)) {
                 r->send(400, "application/json", "{\"status\":\"error\",\"message\":\"Invalid JSON\"}");
@@ -374,6 +380,10 @@ void initAsyncWebServer() {
 void webServerLoop() {
     if (pendingReboot && millis() >= rebootAtMs) {
         pendingReboot = false;
+        if (pendingSaveSettings) {
+            pendingSaveSettings = false;
+            saveAllSettings();
+        }
         dataStoreSaveBackup();
         ESP.restart();
     }

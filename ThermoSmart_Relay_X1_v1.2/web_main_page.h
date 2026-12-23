@@ -96,9 +96,9 @@ button,input{font:inherit;color:inherit}
 <div><span class="b-t">ThermoSmart</span><span class="b-s">Климат-контроль</span></div>
 </a>
 <div class="nav">
-<a href="/" class="nbtn act">Управление</a>
+<a href="/" class="nbtn act">Главная</a>
 <a href="/stats" class="nbtn">Статистика</a>
-<a href="/logs" class="nbtn">Журнал</a>
+<a href="/logs" class="nbtn">Логи</a>
 </div>
 </header>
 
@@ -332,7 +332,16 @@ toast('Сброс до заводских настроек. Перезагруз
 try{await fetch('/factory-reset');}catch(e){}
 }
 
-document.addEventListener('DOMContentLoaded',()=>{load();loadBuz();wifiStat();setInterval(load,5000);setInterval(wifiStat,15000);});
+document.addEventListener('DOMContentLoaded',()=>{
+load();
+loadBuz();
+wifiStat();
+setInterval(()=>{if(!document.hidden)load();},5000);
+setInterval(()=>{if(!document.hidden)wifiStat();},15000);
+document.addEventListener('visibilitychange',()=>{
+if(!document.hidden){load();wifiStat();}
+});
+});
 </script>
 </body>
 </html>

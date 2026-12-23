@@ -64,9 +64,9 @@ button,input{font:inherit;color:inherit}
 <div><span class="b-t">ThermoSmart</span><span class="b-s">Климат-контроль</span></div>
 </a>
 <div class="nav">
-<a href="/" class="nbtn">Управление</a>
+<a href="/" class="nbtn">Главная</a>
 <a href="/stats" class="nbtn">Статистика</a>
-<a href="/logs" class="nbtn act">Журнал</a>
+<a href="/logs" class="nbtn act">Логи</a>
 </div>
 </header>
 
@@ -131,6 +131,11 @@ box.innerHTML=vis.map(x=>'<div class="row"><span class="time">'+esc(x.t)+'</span
 }
 document.getElementById('vis').textContent='Показано: '+vis.length;
 }
+function canAutoPoll(){
+const box=document.getElementById('list');
+const q=document.getElementById('qInp').value.trim();
+return !document.hidden&&!q&&box.scrollTop<10;
+}
 async function loadLogs(){
 try{
 const r1=await fetch('/api/logs?t='+Date.now());
@@ -161,10 +166,11 @@ await fetch('/api/logs/clear',{method:'POST'});
 loadLogs();
 }
 setInterval(()=>{
-const box=document.getElementById('list');
-const q=document.getElementById('qInp').value.trim();
-if(!q&&box.scrollTop<10)loadLogs();
+if(canAutoPoll())loadLogs();
 },8000);
+document.addEventListener('visibilitychange',()=>{
+if(canAutoPoll())loadLogs();
+});
 document.addEventListener('DOMContentLoaded',loadLogs);
 </script>
 </body>

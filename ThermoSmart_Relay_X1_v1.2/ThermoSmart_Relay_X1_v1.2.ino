@@ -4,6 +4,10 @@
 #include <Wire.h>
 #include <time.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
+#include <lwip/etharp.h>
+#include <lwip/netif.h>
+#include <lwip/tcpip.h>
 
 #include "config.h"
 #include "buzzer.h"
@@ -37,11 +41,25 @@ bool apModeActive = false;
 unsigned long lastMemCheck = 0;
 bool buzzerEnabled = true;
 
+// Отложенная запись настроек во Flash из loopTask (вместо async_tcp)
+volatile bool pendingSaveSettings = false;
+
 // Неблокирующее переподключение Wi-Fi из веб-интерфейса
 bool pendingWifiConnect = false;
 String pendingWifiSsid = "";
 String pendingWifiPass = "";
 unsigned long wifiConnectAtMs = 0;
+
+// Обслуживание радиомодуля и ARP-присутствия
+static bool wifiPsConfigured = false;
+static unsigned long lastGratuitousArpMs = 0;
+
+static void sendGratuitousArpCb(void* arg) {
+    (void)arg;
+    if (netif_default != nullptr) {
+        etharp_gratuitous(netif_default);
+    }
+}
 
 // ========== SHTC3 ==========
 static uint8_t shtc3Crc8(const uint8_t* data, size_t len) {
@@ -178,6 +196,7 @@ static bool beginWifiStation(bool keepApAlive = false) {
     String ssid, pass;
     if (!getSavedWifiCredentials(ssid, pass)) return false;
 
+    wifiPsConfigured = false;
     WiFi.mode(keepApAlive ? WIFI_AP_STA : WIFI_STA);
     WiFi.setHostname("thermosmart");
     WiFi.setAutoReconnect(true);
@@ -205,6 +224,7 @@ bool connectToWiFi() {
 void startAPMode() {
     if (!apModeActive) {
         apModeActive = true;
+        wifiPsConfigured = false;
         lastApRetryCheck = millis();
         WiFi.mode(WIFI_AP_STA);
         WiFi.softAP(AP_SSID, AP_PASSWORD);
@@ -223,6 +243,24 @@ void stopAPMode() {
     }
 }
 
+static void maintainNetworkHealth() {
+    if (WiFi.status() != WL_CONNECTED) {
+        wifiPsConfigured = false;
+        return;
+    }
+
+    if (!wifiPsConfigured) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        wifiPsConfigured = true;
+    }
+
+    unsigned long now = millis();
+    if (now - lastGratuitousArpMs >= 25000UL) {
+        lastGratuitousArpMs = now;
+        tcpip_callback_with_block(sendGratuitousArpCb, nullptr, 0);
+    }
+}
+
 void checkWiFi() {
     if (pendingWifiConnect && millis() >= wifiConnectAtMs) {
         pendingWifiConnect = false;
@@ -230,6 +268,10 @@ void checkWiFi() {
         preferences.putString("ssid", pendingWifiSsid);
         preferences.putString("password", pendingWifiPass);
         preferences.end();
+        if (pendingSaveSettings) {
+            pendingSaveSettings = false;
+            saveAllSettings();
+        }
         dataStoreSaveBackup();
         ESP.restart();
     }
@@ -247,6 +289,8 @@ void checkWiFi() {
         wifiReconnectFails = 0;
         return;
     }
+
+    wifiPsConfigured = false;
 
     if (apModeActive) {
         if (now - lastApRetryCheck >= 180000UL) {
@@ -330,6 +374,10 @@ void checkMemory() {
         lastMemCheck = millis();
         if (ESP.getFreeHeap() < CRITICAL_MEMORY_THRESHOLD) {
             LOG_ERROR("Критически мало RAM: %u Б, перезагрузка", ESP.getFreeHeap());
+            if (pendingSaveSettings) {
+                pendingSaveSettings = false;
+                saveAllSettings();
+            }
             dataStoreSaveBackup();
             ESP.restart();
         }
@@ -361,6 +409,11 @@ void setup() {
     buzzerInit(BUZZER_PIN);
     if (buzzerEnabled) buzzerDoubleClick();
 
+    // Запускаем датчик и логику реле сразу, не дожидаясь Wi-Fi
+    readSensors();
+    updateThermostatLogic();
+    lastSensorRead = millis();
+
     LOG_INFO("Запуск ThermoSmart v" FW_VERSION " (Free Heap: %u B)", ESP.getFreeHeap());
 
     if (connectToWiFi()) {
@@ -370,14 +423,20 @@ void setup() {
     }
 
     initAsyncWebServer();
-    readSensors();
 }
 
 void loop() {
     esp_task_wdt_reset();
     checkBootButton();
     checkMemory();
+
+    if (pendingSaveSettings) {
+        pendingSaveSettings = false;
+        saveAllSettings();
+    }
+
     checkWiFi();
+    maintainNetworkHealth();
 
     if (apModeActive) dnsServer.processNextRequest();
 

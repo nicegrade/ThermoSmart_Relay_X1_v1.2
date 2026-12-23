@@ -63,9 +63,9 @@ button{font:inherit;color:inherit}
 <div><span class="b-t">ThermoSmart</span><span class="b-s">Климат-контроль</span></div>
 </a>
 <div class="nav">
-<a href="/" class="nbtn">Управление</a>
+<a href="/" class="nbtn">Главная</a>
 <a href="/stats" class="nbtn act">Статистика</a>
-<a href="/logs" class="nbtn">Журнал</a>
+<a href="/logs" class="nbtn">Логи</a>
 </div>
 </header>
 
