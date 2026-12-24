@@ -54,6 +54,12 @@ unsigned long wifiConnectAtMs = 0;
 static bool wifiPsConfigured = false;
 static unsigned long lastGratuitousArpMs = 0;
 
+// Флаги событий Wi-Fi для безопасной записи в журнал из loop()
+static volatile bool evWifiDiscPending = false;
+static volatile uint8_t evWifiDiscReason = 0;
+static volatile bool evWifiGotIpPending = false;
+static unsigned long lastDiagLogMs = 0;
+
 static void sendGratuitousArpCb(void* arg) {
     (void)arg;
     if (netif_default != nullptr) {
@@ -416,6 +422,15 @@ void setup() {
 
     LOG_INFO("Запуск ThermoSmart v" FW_VERSION " (Free Heap: %u B)", ESP.getFreeHeap());
 
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            evWifiDiscReason = info.wifi_sta_disconnected.reason;
+            evWifiDiscPending = true;
+        } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            evWifiGotIpPending = true;
+        }
+    });
+
     if (connectToWiFi()) {
         syncNTP();
     } else {
@@ -429,6 +444,21 @@ void loop() {
     esp_task_wdt_reset();
     checkBootButton();
     checkMemory();
+
+    if (evWifiDiscPending) {
+        evWifiDiscPending = false;
+        LOG_WARN("WIFI_DISC reason=%u", evWifiDiscReason);
+    }
+    if (evWifiGotIpPending) {
+        evWifiGotIpPending = false;
+        LOG_INFO("WIFI_GOT_IP %s rssi=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    }
+    if (millis() - lastDiagLogMs >= 300000UL) {
+        lastDiagLogMs = millis();
+        LOG_INFO("STAT st=%d rssi=%d heap=%u min=%u",
+                 (int)WiFi.status(), WiFi.RSSI(),
+                 ESP.getFreeHeap(), ESP.getMinFreeHeap());
+    }
 
     if (pendingSaveSettings) {
         pendingSaveSettings = false;
